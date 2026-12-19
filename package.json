@@ -1,12 +1,18 @@
 {
   "name": "herdr-dsh",
-  "version": "0.1.0",
-  "description": "Report a DeepSeek Harness TUI to Herdr as a first-class agent: idle/working/blocked state, resume, and release.",
+  "version": "0.2.0",
+  "description": "DSH bundle plugin that reports DeepSeek Harness lifecycle state, block reason, session identity, and resume command to Herdr.",
   "type": "module",
   "main": "index.js",
   "exports": "./index.js",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "files": [
     "index.js",
+    "cordis.patch.yml",
     "README.md",
     "LICENSE",
     "install.sh"
@@ -31,6 +37,6 @@
     "url": "https://github.com/zeidalqadri/herdr-dsh/issues"
   },
   "scripts": {
-    "check": "node --check index.js && node -e \"import('./index.js').then(m => { if (typeof m.apply !== 'function') process.exit(1); console.log('herdr-dsh ok') })\""
+    "check": "node --check index.js && node --test"
   }
 }

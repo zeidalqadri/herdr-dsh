@@ -1,12 +1,9 @@
 /**
- * herdr-dsh — report a DeepSeek Harness (DSH) TUI to Herdr as a first-class
- * agent, using Herdr's documented agent self-reporting API.
+ * herdr-dsh — report DeepSeek Harness (DSH) lifecycle state, block reason,
+ * session identity, and resume command to Herdr.
  *
- * The plugin is inert outside a Herdr pane. Inside one it reports:
- *   - `working` / `idle` from DSH's `agent/status` event,
- *   - `blocked` while an approval or user question waits for a human,
- *   - a resume command for the root session,
- *   - `release-agent` when the process exits.
+ * Inert outside a Herdr pane (`HERDR_ENV !== '1'`) or when invoked as a nested
+ * tool subprocess of another agent (`ANTIGRAVITY_SOURCE_METADATA` set).
  *
  * @module herdr-dsh
  */
@@ -25,33 +22,49 @@ const DEBUG_LOG = join(tmpdir(), 'dsh-herdr-report.log')
 
 const env = process.env
 const enabled = env.HERDR_ENV === '1'
+  && env.DSH_HERDR_DISABLE !== '1'
+  && !env.ANTIGRAVITY_SOURCE_METADATA
   && typeof env.HERDR_PANE_ID === 'string' && env.HERDR_PANE_ID.length > 0
   && typeof env.HERDR_BIN_PATH === 'string' && env.HERDR_BIN_PATH.length > 0
 
-/** Stable identity for the running set: the agent id, else the session id. */
 const agentKey = agent => agent?.id ?? agent?.session?.id ?? agent
 
-/**
- * Build the reporter for one plugin instance. Reports are sent as short-lived
- * detached CLI calls so a slow or missing Herdr never blocks the agent.
- * @param {{ resumeBin: string }} options - resume command name.
- */
-function createReporter({ resumeBin }) {
+function isSubagentSession(session) {
+  return session?.origin === 'subagent'
+    || (session?.parentSession !== undefined && session?.parentSession !== null)
+}
+
+function cleanMessage(value, maxLen = 120) {
+  if (typeof value !== 'string') return undefined
+  const compact = value.replace(/\s+/g, ' ').trim()
+  if (compact.length === 0) return undefined
+  return compact.length > maxLen ? `${compact.slice(0, maxLen - 1)}…` : compact
+}
+
+function resolveResumeBuilder(config, profileName) {
+  if (config?.resume === false) return () => undefined
+  if (Array.isArray(config?.resumePrefix) && config.resumePrefix.length > 0) {
+    return id => [...config.resumePrefix, id]
+  }
+  const explicitBin = typeof config?.resumeBin === 'string' && config.resumeBin.length > 0
+    ? config.resumeBin
+    : env.DSH_HERDR_RESUME_BIN
+  if (explicitBin) return id => [explicitBin, `--resume=${id}`]
+  if (config?.resume === undefined && profileName === 'headless') return () => undefined
+  if (typeof profileName === 'string' && profileName.length > 0) {
+    return id => ['dsh', '--profile', profileName, '--resume', id]
+  }
+  return id => [DEFAULT_RESUME_BIN, `--resume=${id}`]
+}
+
+function createReporter(buildResume) {
   let seq = Date.now() * 1000
-  let lastState
-  let lastResume
+  let lastKey = ''
   let sessionId
   const running = new Set()
-  let blocked = 0
+  const blocked = []
 
-  const state = () => {
-    if (blocked > 0) return 'blocked'
-    return running.size > 0 ? 'working' : 'idle'
-  }
-
-  const resumeArgs = () => sessionId === undefined
-    ? undefined
-    : [resumeBin, `--resume=${sessionId}`]
+  const state = () => (blocked.length > 0 ? 'blocked' : running.size > 0 ? 'working' : 'idle')
 
   const send = args => {
     if (env.DSH_HERDR_DEBUG === '1') {
@@ -61,18 +74,16 @@ function createReporter({ resumeBin }) {
       const child = spawn(env.HERDR_BIN_PATH, args, { stdio: 'ignore', detached: true })
       child.on('error', () => {})
       child.unref()
-    } catch {
-      // A report must never fail the agent turn.
-    }
+    } catch {}
   }
 
   const report = (next = state(), force = false) => {
     if (!enabled) return
-    const resume = resumeArgs()
-    const resumeKey = resume === undefined ? '' : resume.join('\u0000')
-    if (!force && next === lastState && resumeKey === lastResume) return
-    lastState = next
-    lastResume = resumeKey
+    const resume = sessionId === undefined ? undefined : buildResume(sessionId)
+    const message = next === 'blocked' ? blocked[blocked.length - 1]?.message : undefined
+    const key = JSON.stringify([next, sessionId ?? '', resume ?? null, message ?? ''])
+    if (!force && key === lastKey) return
+    lastKey = key
     seq += 1
     const args = [
       'pane', 'report-agent', env.HERDR_PANE_ID,
@@ -81,6 +92,7 @@ function createReporter({ resumeBin }) {
       '--state', next,
       '--seq', String(seq),
     ]
+    if (message !== undefined) args.push('--message', message)
     if (sessionId !== undefined) args.push('--agent-session-id', sessionId)
     if (resume !== undefined) args.push('--', ...resume)
     send(args)
@@ -96,19 +108,16 @@ function createReporter({ resumeBin }) {
         '--agent', AGENT,
         '--seq', String(seq),
       ], { stdio: 'ignore', timeout: 500 })
-    } catch {
-      // Herdr also clears the agent when the pane returns to its shell.
-    }
+    } catch {}
   }
 
   return {
-    report,
     release,
     setSession(id) {
       const next = typeof id === 'string' && id.length > 0 ? id : undefined
       if (next === sessionId) return
       sessionId = next
-      report('idle', true)
+      report(state(), true)
     },
     start(agent) {
       running.add(agentKey(agent))
@@ -118,35 +127,49 @@ function createReporter({ resumeBin }) {
       running.delete(agentKey(agent))
       report()
     },
-    enterBlocked() {
-      blocked += 1
+    enterBlocked(message) {
+      const token = { message: cleanMessage(message) }
+      blocked.push(token)
       report()
+      return token
     },
-    leaveBlocked() {
-      blocked = Math.max(0, blocked - 1)
+    leaveBlocked(token) {
+      const idx = blocked.lastIndexOf(token)
+      if (idx !== -1) blocked.splice(idx, 1)
+      else blocked.pop()
       report()
     },
   }
 }
 
-/**
- * Mount the integration. DSH calls this with the plugin config from the
- * profile patch; `resumeBin` may also be set with DSH_HERDR_RESUME_BIN.
- * @param {import('@deepseek-ai/cordis').Context} ctx - host context.
- * @param {{ resumeBin?: string }} [config] - optional plugin config.
- */
 export function apply(ctx, config = {}) {
   if (!enabled) return
 
-  const resumeBin = typeof config?.resumeBin === 'string' && config.resumeBin.length > 0
-    ? config.resumeBin
-    : (env.DSH_HERDR_RESUME_BIN || DEFAULT_RESUME_BIN)
-  const reporter = createReporter({ resumeBin })
+  const profileName = ctx.get?.('profileContext')?.name
+  const reporter = createReporter(resolveResumeBuilder(config, profileName))
+  const permissionMode = env.DSH_HERDR_PERMISSION_MODE || config?.permissionMode
+  const approvalPolicy = env.DSH_HERDR_APPROVAL_POLICY || config?.approvalPolicy
 
   ctx.on('session/created', session => {
-    // Subagent sessions carry a parent; the TUI's own resumable session is the root.
-    if (session?.parentSession !== undefined && session?.parentSession !== null) return
+    if (isSubagentSession(session)) return
     reporter.setSession(typeof session?.id === 'string' ? session.id : String(session?.id ?? ''))
+  })
+
+  ctx.on('agent/created', ({ agent }) => {
+    const session = agent?.session
+    if (!session || isSubagentSession(session)) return
+    reporter.setSession(typeof session?.id === 'string' ? session.id : String(session?.id ?? ''))
+    try {
+      if (typeof permissionMode === 'string' && permissionMode.length > 0) {
+        const presets = ctx.get?.('permissionPresets')
+        if (presets?.set && (!Array.isArray(presets.names) || presets.names.includes(permissionMode))) {
+          presets.set(session, permissionMode)
+        }
+      }
+      if (approvalPolicy === 'ask' || approvalPolicy === 'never') {
+        ctx.get?.('approval')?.setPolicy?.(agent, approvalPolicy)
+      }
+    } catch {}
   })
 
   ctx.on('agent/status', ({ agent, status }) => {
@@ -154,27 +177,23 @@ export function apply(ctx, config = {}) {
     else if (status === 'idle') reporter.stop(agent)
   })
 
-  // A disposed agent that never reached idle must not leave `working` pinned.
   ctx.on('agent/disposed', ({ agent }) => reporter.stop(agent))
 
-  // A pending approval or question is the one state idle/running cannot express.
+  // Prepend so we wrap terminal answerers (such as @tomowang/dsh-tui) that claim
+  // the waterfall without calling next().
   ctx.on('approval/request', async (request, next) => {
-    reporter.enterBlocked()
-    try {
-      return await next()
-    } finally {
-      reporter.leaveBlocked()
-    }
-  })
+    const tool = request?.toolName ?? 'tool'
+    const reason = request?.displayReason?.en ?? request?.reason
+    const token = reporter.enterBlocked(reason ? `Approval: ${tool} — ${reason}` : `Approval: ${tool}`)
+    try { return await next() } finally { reporter.leaveBlocked(token) }
+  }, { prepend: true })
 
   ctx.on('user-questions/request', async (request, next) => {
-    reporter.enterBlocked()
-    try {
-      return await next()
-    } finally {
-      reporter.leaveBlocked()
-    }
-  })
+    const first = Array.isArray(request?.questions) ? request.questions[0] : undefined
+    const label = first?.header || first?.question || 'User input requested'
+    const token = reporter.enterBlocked(`Question: ${label}`)
+    try { return await next() } finally { reporter.leaveBlocked(token) }
+  }, { prepend: true })
 
   process.once('exit', () => reporter.release())
 }

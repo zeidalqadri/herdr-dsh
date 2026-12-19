@@ -1,55 +1,54 @@
 # herdr-dsh
 
-Herdr integration for the **DeepSeek Harness (DSH)** terminal UI.
+Herdr integration bundle for **DeepSeek Harness (DSH)** (`0.2.x` / `0.3.x` profiles including `@tomowang/dsh-tui` and `headless`, plus `0.1.x`).
 
-Herdr normally shows a DSH pane as `unknown` because it has no built-in DSH
-process manifest. This plugin makes DSH report itself through Herdr's
-[agent API](https://herdr.dev/docs/add-herdr-support/), so you get:
+Herdr normally shows a DSH pane as `unknown` without a built-in DSH manifest.
+This Cordis bundle makes DSH report itself through Herdr's
+[agent API](https://herdr.dev/docs/add-herdr-support/), giving you:
 
 - `dsh` in `herdr agent list` and the sidebar;
 - `idle` / `working` / `done` from real harness events;
-- `blocked` while an approval or `ask_user_question` prompt waits for you;
-- the same conversation restored after a Herdr server restart;
-- automatic release when the TUI exits.
-
-No Herdr rebuild or pull request is required.
+- `blocked` + reason (`--message`) while an approval or `ask_user_question` prompt waits for you;
+- conversation restore after a Herdr server restart (`dsh --profile <name> --resume <id>` on `0.2.x+`, `deepseek --resume=<id>` on `0.1.x`);
+- optional startup permission/approval overrides via environment variables;
+- automatic release when the process exits.
 
 ## Requirements
 
-- **Herdr 0.9.2+** for resume support; state reporting works on 0.9.x.
-- A DSH TUI built on Cordis profiles. The 0.1.x TUI is the one shipped by
-  `@peiyu_wang/deepseek-harness-cli`; the official 0.2.x CLI no longer includes
-  a TUI.
+- **Herdr 0.9.2+** for resume support (state reporting works on 0.9.x).
+- **DSH `0.2.x` / `0.3.x`** (`@deepseek-ai/dsh`, with an interactive TUI bundle such as `@tomowang/dsh-tui` and/or `headless`), or the `0.1.x` TUI.
 - **Node.js 22+**.
-
-Tested with Herdr 0.9.3 and DSH 0.1.0-rc.15 on macOS.
 
 ## Install
 
-Clone next to the harness home and run the installer:
+### DSH 0.2.x+ (recommended — native DSH bundle)
+
+`herdr-dsh` declares `dsh.bundle.patch` in `package.json`, so `dsh plugin` wires it automatically with no manual `cordis.patch.yml` editing:
+
+```sh
+# Install into your TUI profile (and/or headless):
+dsh plugin --profile tui add git+https://github.com/zeidalqadri/herdr-dsh.git
+dsh plugin --profile headless add git+https://github.com/zeidalqadri/herdr-dsh.git
+```
+
+Or from a local clone:
 
 ```sh
 git clone https://github.com/zeidalqadri/herdr-dsh.git "$HOME/.dsh/herdr-dsh"
-"$HOME/.dsh/herdr-dsh/install.sh"
+"$HOME/.dsh/herdr-dsh/install.sh"          # installs into tui and headless if present
+"$HOME/.dsh/herdr-dsh/install.sh" tui      # or specific profile(s)
 ```
 
-The script links the package into `~/.dsh/profiles/tui/node_modules`, backs up
-`cordis.patch.yml`, appends the insert entry, and validates the composed profile
-when `dsh` is on `PATH`. It is safe to run twice.
+Restart DSH in its Herdr pane once so the profile loads the bundle.
 
-If `DSH_HOME` is set, the script uses `$DSH_HOME/profiles/tui`.
-
-Restart the DSH TUI in its Herdr pane once. Profiles are read at boot, so a
-running pane will not hot-load the plugin.
-
-### Manual install
+### DSH 0.1.x (manual patch)
 
 ```sh
 mkdir -p "$HOME/.dsh/profiles/tui/node_modules"
 ln -sfn "$HOME/.dsh/herdr-dsh" "$HOME/.dsh/profiles/tui/node_modules/herdr-dsh"
 ```
 
-Add this to `~/.dsh/profiles/tui/cordis.patch.yml`:
+Add to `~/.dsh/profiles/tui/cordis.patch.yml`:
 
 ```yaml
 - insert:
@@ -57,23 +56,18 @@ Add this to `~/.dsh/profiles/tui/cordis.patch.yml`:
       name: 'herdr-dsh'
 ```
 
-If the file currently contains only `[]`, replace it with the block above.
-
 ## Verify
 
-Inside the pane that runs `dsh`:
+Inside the pane running `dsh`:
 
 ```sh
 herdr pane get "$HERDR_PANE_ID"
 herdr agent list
 ```
 
-Expected: the pane has `agent: dsh` and `agent_status: idle`. Send a prompt and
-the state moves through `working` to `done`; an approval prompt shows `blocked`.
-Herdr's `done` is an unviewed completion — `idle` and `done` both mean the agent
-is ready for input.
+Expected: `agent: dsh` and `agent_status: idle`. Sending a prompt transitions through `working` to `done`; an approval or question prompt shows `blocked`.
 
-The resume command is persisted in `~/.config/herdr/session.json`:
+Check the persisted resume command in `~/.config/herdr/session.json`:
 
 ```sh
 jq '.. | objects | select(.agent_resume?.source == "dsh") | .agent_resume' \
@@ -82,54 +76,50 @@ jq '.. | objects | select(.agent_resume?.source == "dsh") | .agent_resume' \
 
 ## Configuration
 
-| Option | Default | Meaning |
-|---|---|---|
-| `resumeBin` / `DSH_HERDR_RESUME_BIN` | `deepseek` | Command Herdr runs to resume the session. The 0.1.x CLI installs `deepseek` and `dsh` aliases; use `dsh` if only that alias exists. |
-| `DSH_HERDR_DEBUG=1` | off | Append report argv to `$TMPDIR/dsh-herdr-report.log`. |
+Defaults are inferred automatically from `ctx.profileContext.name`:
+- interactive profiles (e.g. `tui`) report `dsh --profile <name> --resume <id>`;
+- `headless` omits the resume command (while still reporting `--agent-session-id`);
+- `0.1.x` (no `profileContext`) falls back to `deepseek --resume=<id>`.
 
-Plugin config in the profile patch:
+| Option / Env | Default | Meaning |
+| --- | --- | --- |
+| `resume` | `true` (`false` on `headless`) | Set `false` to disable resume argv while keeping state and session ID reporting. |
+| `resumePrefix` | `['dsh', '--profile', name, '--resume']` | Explicit command prefix array before `<sessionId>`. |
+| `resumeBin` / `DSH_HERDR_RESUME_BIN` | `deepseek` (0.1.x fallback) | Single-binary override emitting `<bin> --resume=<id>`. |
+| `permissionMode` / `DSH_HERDR_PERMISSION_MODE` | unset | Apply a startup permission preset (`read-only`, `workspace-write`, `danger-full-access`) on root agent creation. |
+| `approvalPolicy` / `DSH_HERDR_APPROVAL_POLICY` | unset | Apply a startup approval policy (`ask`, `never`) on root agent creation. |
+| `DSH_HERDR_DISABLE=1` | off | Disable reporting for a specific process. |
+| `DSH_HERDR_DEBUG=1` | off | Append report argv JSON lines to `$TMPDIR/dsh-herdr-report.log`. |
+
+Example override in a profile's `cordis.patch.yml`:
 
 ```yaml
-- insert:
-    - id: herdr-dsh
-      name: 'herdr-dsh'
-      config:
-        resumeBin: dsh
+- id: herdr-dsh
+  config:
+    resumePrefix: [dsh, --profile, tui, --resume]
 ```
 
 ## How it works
 
 | DSH signal | Herdr report |
-|---|---|
+| --- | --- |
 | `agent/status` `running` | `working` |
 | `agent/status` `idle` | `idle` |
-| `approval/request` or `user-questions/request` pending | `blocked` |
-| root `session/created` | session id + `resumeBin --resume=<id>` |
+| `approval/request` or `user-questions/request` (prepended) | `blocked` + `--message` |
+| root `session/created` / `agent/created` | `--agent-session-id` + resume argv |
 | `agent/disposed` | removes that agent from the running set |
 | process `exit` | `pane release-agent` |
 
-A running counter keeps the pane `working` while subagents are active. Every
-call is a short-lived detached `herdr` invocation with errors ignored, so a
-slow or missing Herdr never fails the agent turn. Outside Herdr
-(`HERDR_ENV != 1`) `apply()` returns immediately and the plugin is inert.
+Approval and question listeners register with `{ prepend: true }` so they observe `blocked` state even before terminal answerers (such as `@tomowang/dsh-tui`) that claim the waterfall without calling `next()`.
 
-## Limitations
-
-- Herdr has no built-in DSH manifest, so this is a **self-reported** agent.
-  Herdr 0.9.3 shows the state but does not display the self-reported session id
-  in `agent list`; the resume argv is persisted under `agent_resume` in
-  `session.json` and is what a restore uses.
-- Targets the 0.1.x TUI. The official 0.2.x CLI has no TUI. The events used
-  here are part of the harness Cordis core, but other DSH surfaces are untested.
-- The plugin reports only semantic state, the session id, and the resume
-  command. It does not read credentials, prompts, or model output.
-- Not affiliated with Herdr or DeepSeek.
+A running counter keeps the pane `working` while subagents are active. Every call is a short-lived detached `herdr` invocation with errors ignored, so a slow or missing Herdr never fails an agent turn. Outside Herdr (`HERDR_ENV != 1`) or inside nested tool subprocesses (`ANTIGRAVITY_SOURCE_METADATA` set), the plugin is inert.
 
 ## Uninstall
 
-Remove the `herdr-dsh` insert from `cordis.patch.yml` and delete
-`~/.dsh/profiles/tui/node_modules/herdr-dsh`, then restart the TUI. The
-installer keeps a timestamped backup of the patch file.
+```sh
+dsh plugin --profile tui remove herdr-dsh
+dsh plugin --profile headless remove herdr-dsh
+```
 
 ## License
 
